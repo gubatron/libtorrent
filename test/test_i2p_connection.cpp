@@ -666,12 +666,13 @@ TORRENT_TEST(accept_left_open_by_sam_bridge)
 	serve_sam_session(ios, sam, ctrl2);
 	TEST_CHECK(serve_sam_accept(ios, sam, accept2));
 
-	// the old one was given up
+	// the old one was given up. Closing a socket with an outstanding read resets
+	// the connection on windows
 	accept1.non_blocking(true, ignore);
 	char c;
 	error_code ec;
 	accept1.read_some(boost::asio::buffer(&c, 1), ec);
-	TEST_EQUAL(ec, error_code(boost::asio::error::eof));
+	TEST_CHECK(ec == boost::asio::error::eof || ec == boost::asio::error::connection_reset);
 
 	// one incoming connection is followed by the next
 	write_sam_line(accept2, "STREAM STATUS RESULT=OK\n" + local_dest + "\n");
