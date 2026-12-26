@@ -675,8 +675,6 @@ private:
 			return;
 		}
 
-		m_master = s->is_master();
-
 		// from now on, there is always an outstanding read
 		read_line(s);
 
@@ -715,11 +713,9 @@ private:
 			e = error_code(i2p_error::parse_failed, i2p_category());
 
 		if (e)
-		{
-			m_i2p_local_endpoint.clear();
-			m_local_dest_hash.clear();
 			drop_session(e);
-		}
+		else
+			m_master = m_sam_socket->is_master();
 
 		std::move(h)(e);
 	}

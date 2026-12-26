@@ -140,8 +140,6 @@ namespace libtorrent {
 	{
 		if (m_sam_socket) m_sam_socket->close(e);
 		drop_session(boost::asio::error::operation_aborted);
-		m_i2p_local_endpoint.clear();
-		m_local_dest_hash.clear();
 	}
 
 	void i2p_connection::close_sam_socket(error_code const& ec)
@@ -154,13 +152,15 @@ namespace libtorrent {
 			post(m_io_service,
 				[h = std::exchange(m_sam_socket->on_lookup, nullptr), ec] { h(ec, nullptr); });
 		m_sam_socket.reset();
+		m_i2p_local_endpoint.clear();
+		m_local_dest_hash.clear();
+		m_master = false;
 	}
 
 	void i2p_connection::drop_session(error_code const& ec)
 	{
 		close_sam_socket(ec);
 		m_state = sam_idle;
-		m_master = false;
 		abort_name_lookups(ec);
 	}
 

@@ -375,7 +375,7 @@ TORRENT_TEST(closed_sam_socket_fails_name_lookups)
 
 	TEST_EQUAL(next_reply, replies.size());
 	TEST_CHECK(!open_ec);
-	TEST_EQUAL(conn.local_endpoint(), local_dest);
+	TEST_CHECK(conn.local_endpoint().empty());
 	TEST_CHECK(!conn.is_open());
 	TEST_CHECK(r1->called);
 	TEST_CHECK(r2->called);
@@ -1253,6 +1253,8 @@ TORRENT_TEST(sam_session_ends_while_idle)
 			sam.close_connection();
 		run_until_true(ios, [&] { return !conn.is_open(); });
 		TEST_CHECK(!conn.is_master_session());
+		TEST_CHECK(conn.local_endpoint().empty());
+		TEST_CHECK(conn.local_destination_hash().is_all_zeros());
 
 		sam.serve(master_session_replies);
 		open_sam_session(ios, conn, sam);
@@ -1397,6 +1399,57 @@ TORRENT_TEST(sam_master_session_fallback_is_bounded)
 	TEST_EQUAL(opened, 1);
 	TEST_EQUAL(sam.lines.size(), 2);
 	sam.close();
+	run_to_completion(ios);
+}
+
+// what is known about a session must not outlive it, and is not known until the
+// new one is up
+TORRENT_TEST(sam_session_replaced)
+{
+	io_context ios;
+	scripted_sam sam1(ios);
+	sam1.serve(master_session_replies);
+	i2p_connection conn(ios);
+	open_sam_session(ios, conn, sam1);
+	TEST_CHECK(conn.is_master_session());
+	TEST_EQUAL(conn.local_endpoint(), local_dest);
+
+	auto const check_unknown = [&] {
+		TEST_CHECK(!conn.is_master_session());
+		TEST_CHECK(conn.local_endpoint().empty());
+		TEST_CHECK(conn.local_destination_hash().is_all_zeros());
+	};
+
+	// this SAM bridge has a problem with our destination
+	scripted_sam sam2(ios);
+	sam2.serve({master_session_replies[0],
+		master_session_replies[1],
+		master_session_replies[2],
+		"NAMING REPLY RESULT=KEY_NOT_FOUND NAME=ME\n"});
+	bool done = false;
+	error_code open_ec;
+	conn.open("127.0.0.1", sam2.port(), i2p_session_options{}, [&](error_code const& ec) {
+		open_ec = ec;
+		done = true;
+	});
+	check_unknown();
+	run_until_true(ios, [&] {
+		check_unknown();
+		return done;
+	});
+	TEST_EQUAL(open_ec, error_code(i2p_error::key_not_found));
+	TEST_CHECK(!conn.is_open());
+
+	scripted_sam sam3(ios);
+	sam3.serve(master_session_replies);
+	open_sam_session(ios, conn, sam3);
+	TEST_CHECK(conn.is_master_session());
+	error_code ignore;
+	conn.close(ignore);
+	check_unknown();
+	sam1.close();
+	sam2.close();
+	sam3.close();
 	run_to_completion(ios);
 }
 #else
