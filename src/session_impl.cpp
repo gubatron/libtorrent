@@ -2435,6 +2435,16 @@ retry:
 		// it's OK to start torrents and use this socket to
 		// do i2p name lookups
 
+		// an accept still pending belongs to a previous SAM session, and would
+		// never complete. Its socket is in use until on_i2p_accept() is called,
+		// which starts the next one
+		if (m_i2p_listen_socket)
+		{
+			error_code ignore;
+			m_i2p_listen_socket->close(ignore);
+			return;
+		}
+
 		open_new_incoming_i2p_connection();
 	}
 
@@ -2460,11 +2470,18 @@ retry:
 	void session_impl::on_i2p_accept(error_code const& e)
 	{
 		COMPLETE_ASYNC("session_impl::on_i2p_accept");
+		if (e == boost::asio::error::operation_aborted)
+		{
+			// if it was closed for belonging to a previous SAM session, accept on
+			// the current one
+			m_i2p_listen_socket.reset();
+			open_new_incoming_i2p_connection();
+			return;
+		}
 		// whatever the outcome, this accept is done. A socket left behind would
 		// keep open_new_incoming_i2p_connection() from ever accepting again,
 		// not even on a new SAM session
 		auto reset_socket = aux::scope_end([&] { m_i2p_listen_socket.reset(); });
-		if (e == boost::asio::error::operation_aborted) return;
 		if (e)
 		{
 			if (m_alerts.should_post<listen_failed_alert>())

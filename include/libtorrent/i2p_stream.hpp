@@ -193,6 +193,16 @@ struct TORRENT_EXTRA_EXPORT i2p_stream : aux::proxy_base
 	static constexpr int max_line_length = int(aux::max_i2p_destination_len) + 512;
 
 private:
+	// an operation that had completed already when close() was called is
+	// aborted too
+	template <typename Handler>
+	bool handle_error(error_code const& e, Handler&& h)
+	{
+		return proxy_base::handle_error(
+			m_closed ? error_code(boost::asio::error::operation_aborted) : e,
+			std::forward<Handler>(h));
+	}
+
 	enum state_t : std::uint8_t
 	{
 		read_hello_response,

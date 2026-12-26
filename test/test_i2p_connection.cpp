@@ -638,6 +638,47 @@ TORRENT_TEST(accept_after_sam_bridge_restart)
 	TEST_CHECK(serve_sam_accept(ios, sam, accept2));
 }
 
+// up to I2P 2.14.1, the Java SAM bridge doesn't close a pending STREAM ACCEPT
+// when the MASTER session it belongs to ends. It must not keep us from accepting
+// incoming connections on the next session
+TORRENT_TEST(accept_left_open_by_sam_bridge)
+{
+	io_context ios;
+	tcp::acceptor sam(ios, tcp::endpoint(make_address_v4("127.0.0.1"), 0), false);
+
+	settings_pack pack = settings();
+	pack.set_str(settings_pack::listen_interfaces, "127.0.0.1:0");
+	pack.set_str(settings_pack::i2p_hostname, "127.0.0.1");
+	pack.set_int(settings_pack::i2p_port, sam.local_endpoint().port());
+	lt::session ses(pack);
+
+	tcp::socket ctrl1(ios);
+	tcp::socket accept1(ios);
+	serve_sam_session(ios, sam, ctrl1);
+	TEST_CHECK(serve_sam_accept(ios, sam, accept1));
+	write_sam_line(accept1, "STREAM STATUS RESULT=OK\n");
+
+	// only the control connection is closed. The session reconnects on its own
+	error_code ignore;
+	ctrl1.close(ignore);
+	tcp::socket ctrl2(ios);
+	tcp::socket accept2(ios);
+	serve_sam_session(ios, sam, ctrl2);
+	TEST_CHECK(serve_sam_accept(ios, sam, accept2));
+
+	// the old one was given up
+	accept1.non_blocking(true, ignore);
+	char c;
+	error_code ec;
+	accept1.read_some(boost::asio::buffer(&c, 1), ec);
+	TEST_EQUAL(ec, error_code(boost::asio::error::eof));
+
+	// one incoming connection is followed by the next
+	write_sam_line(accept2, "STREAM STATUS RESULT=OK\n" + local_dest + "\n");
+	tcp::socket accept3(ios);
+	TEST_CHECK(serve_sam_accept(ios, sam, accept3));
+}
+
 // the local endpoint of an incoming i2p connection is our end of the SAM
 // bridge connection, which is not one of the outgoing interfaces
 TORRENT_TEST(incoming_i2p_with_outgoing_interfaces)
