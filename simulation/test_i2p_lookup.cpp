@@ -113,24 +113,18 @@ TORRENT_TEST(sam_tracker_priority)
 	};
 	auto const names = lookups([&](i2p_connection& conn, sim::asio::io_context&) {
 		conn.async_name_lookup("active.i2p", done);
-		conn.async_name_lookup("boundary.i2p", done);
-		conn.async_name_lookup("first.i2p", done);
-		conn.async_name_lookup("second.i2p", done);
-		conn.async_name_lookup("shared.i2p", done);
-		conn.async_name_lookup("shared.i2p", done, kind::tracker);
-		// Promote the first peer too, then join an already-promoted name.
-		conn.async_name_lookup("boundary.i2p", done, kind::tracker);
-		conn.async_name_lookup("shared.i2p", done, kind::tracker);
-		conn.async_name_lookup("tracker.i2p", done, kind::tracker);
+		conn.async_name_lookup("tracker1.i2p", done, kind::tracker);
+		conn.async_name_lookup("peer1.i2p", done);
+		conn.async_name_lookup("peer2.i2p", done);
+		conn.async_name_lookup("tracker2.i2p", done, kind::tracker);
+		// joining a lookup doesn't move it
+		conn.async_name_lookup("peer2.i2p", done, kind::tracker);
+		conn.async_name_lookup("tracker1.i2p", done);
 	});
 	TEST_CHECK(names
-		== std::vector<std::string>({"active.i2p",
-			"shared.i2p",
-			"boundary.i2p",
-			"tracker.i2p",
-			"first.i2p",
-			"second.i2p"}));
-	TEST_EQUAL(completed, 9);
+		== std::vector<std::string>(
+			{"active.i2p", "tracker1.i2p", "tracker2.i2p", "peer1.i2p", "peer2.i2p"}));
+	TEST_EQUAL(completed, 7);
 }
 
 // lookups made while the bridge is busy resolving another name
@@ -249,6 +243,80 @@ TORRENT_TEST(close_coalesced_sam_lookups)
 		conn.close(ignore);
 	});
 	TEST_EQUAL(aborted, 6);
+}
+
+// shutting down only fails the lookups that can be aborted
+TORRENT_TEST(abort_sam_lookups)
+{
+	using lt::aux::resolver_flags;
+	std::string const dest = sim::sam_server::make_destination();
+	int aborted = 0;
+	std::vector<std::string> completed;
+	auto const abortable = [&](error_code const& ec, char const* d) {
+		TEST_EQUAL(ec, error_code(boost::asio::error::operation_aborted));
+		TEST_CHECK(d == nullptr);
+		++aborted;
+	};
+	auto const critical = [&](std::string name) {
+		return [&, name](error_code const& ec, char const* d) {
+			TEST_CHECK(!ec);
+			TEST_CHECK(d != nullptr && dest == d);
+			completed.push_back(name);
+		};
+	};
+	auto const names = lookups(
+		[&](i2p_connection& conn, sim::asio::io_context&) {
+			conn.async_name_lookup("active.i2p", abortable);
+			conn.async_name_lookup("peer1.i2p", abortable);
+			conn.async_name_lookup("tracker1.i2p", abortable, kind::tracker);
+			conn.async_name_lookup("tracker2.i2p", abortable, kind::tracker);
+			conn.async_name_lookup(
+				"tracker2.i2p", critical("tracker2"), kind::tracker, resolver_flags{});
+			conn.async_name_lookup("peer2.i2p", abortable);
+			conn.abort();
+			TEST_CHECK(conn.is_open());
+			// the session still takes new lookups
+			conn.async_name_lookup("peer3.i2p", critical("peer3"));
+			conn.async_name_lookup(
+				"tracker3.i2p", critical("tracker3"), kind::tracker, resolver_flags{});
+			conn.async_name_lookup(
+				"active.i2p", critical("active"), kind::tracker, resolver_flags{});
+		},
+		[&](std::string_view, std::string& d) {
+			d = dest;
+			return milliseconds(100);
+		});
+	TEST_CHECK(names
+		== std::vector<std::string>({"active.i2p", "tracker2.i2p", "tracker3.i2p", "peer3.i2p"}));
+	TEST_CHECK(completed == std::vector<std::string>({"active", "tracker2", "tracker3", "peer3"}));
+	TEST_EQUAL(aborted, 5);
+}
+
+// a session that's still being set up can't serve anyone, abort() closes it
+TORRENT_TEST(abort_connecting_sam_session)
+{
+	sim::default_config cfg;
+	sim::simulation sim{cfg};
+	sim::asio::io_context bridge(sim, make_address_v4("60.0.0.1"));
+	sim::asio::io_context client(sim, make_address_v4("50.0.0.1"));
+	sim::sam_server sam(bridge, 7656);
+
+	std::vector<error_code> results;
+	auto const record = [&](error_code const& ec) { results.push_back(ec); };
+	i2p_connection conn(client);
+	conn.open("60.0.0.1", 7656, i2p_session_options{}, record);
+	conn.async_name_lookup(
+		"a.i2p",
+		[&](error_code const& ec, char const*) { record(ec); },
+		kind::tracker,
+		lt::aux::resolver_flags{});
+	conn.abort();
+	sim::timer timeout(sim, seconds(10), [&](error_code const&) { sam.stop(); });
+	sim.run();
+
+	TEST_CHECK(!conn.is_open());
+	TEST_CHECK(
+		results == std::vector<error_code>(2, error_code(boost::asio::error::operation_aborted)));
 }
 
 #else
