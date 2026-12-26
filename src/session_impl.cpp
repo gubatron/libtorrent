@@ -627,6 +627,7 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 		, m_work(make_work_guard(m_io_context))
 #if TORRENT_USE_I2P
 		, m_i2p_conn(m_io_context)
+		, m_i2cp_transport(m_io_context)
 		, m_i2p_reconnect_timer(m_io_context)
 #endif
 		, m_created(clock_type::now())
@@ -1267,6 +1268,7 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 #if TORRENT_USE_I2P
 		m_i2p_reconnect_timer.cancel();
 		m_i2p_conn.close(ec);
+		m_i2cp_transport.close();
 #endif
 		stop_ip_notifier();
 		stop_lsd();
@@ -1496,7 +1498,7 @@ namespace {
 		if ((req.kind & tracker_request::i2p)
 			&& !m_settings.get_str(settings_pack::i2p_hostname).empty())
 		{
-			req.i2pconn = &m_i2p_conn;
+			req.i2pconn = &i2p_conn();
 		}
 #endif
 
@@ -2724,6 +2726,7 @@ retry:
 		{
 			error_code ec;
 			m_i2p_conn.close(ec);
+			m_i2cp_transport.close();
 			return;
 		}
 		TORRENT_ASSERT(!m_abort);
@@ -2735,6 +2738,19 @@ retry:
 			, m_settings.get_int(settings_pack::i2p_inbound_length_variance)
 			, m_settings.get_int(settings_pack::i2p_outbound_length_variance)
 		};
+		if (m_settings.get_int(settings_pack::i2p_protocol) == settings_pack::i2p_i2cp)
+		{
+			error_code ignore;
+			m_i2p_conn.close(ignore);
+			if (m_i2p_listen_socket)
+				m_i2p_listen_socket->close(ignore);
+			m_i2cp_transport.open(m_settings.get_str(settings_pack::i2p_hostname),
+				m_settings.get_int(settings_pack::i2p_port),
+				session_options,
+				std::bind(&session_impl::on_i2p_open, this, _1));
+			return;
+		}
+		m_i2cp_transport.close();
 		m_i2p_conn.open(m_settings.get_str(settings_pack::i2p_hostname)
 			, m_settings.get_int(settings_pack::i2p_port)
 			, session_options
@@ -2759,6 +2775,13 @@ retry:
 #endif
 
 #if TORRENT_USE_I2P
+
+	i2p_transport& session_impl::i2p_conn()
+	{
+		if (m_settings.get_int(settings_pack::i2p_protocol) == settings_pack::i2p_i2cp)
+			return m_i2cp_transport;
+		return m_sam_transport;
+	}
 
 	void session_impl::on_i2p_open(error_code const& ec)
 	{
@@ -2794,8 +2817,17 @@ retry:
 	void session_impl::open_new_incoming_i2p_connection()
 	{
 		if (m_abort) return;
-		if (!m_i2p_conn.is_open()) return;
+		if (!i2p_conn().is_open())
+			return;
 
+		if (&i2p_conn() == &m_i2cp_transport)
+		{
+			m_i2cp_transport.accept([this](socket_type s) {
+				if (!m_abort)
+					incoming_connection(std::move(s));
+			});
+			return;
+		}
 		if (m_i2p_listen_socket) return;
 		m_i2p_listen_socket.emplace(
 			instantiate_connection(m_io_context, m_i2p_conn.proxy()
@@ -2894,7 +2926,8 @@ retry:
 
 		// Check if I2P is still configured and not already connected
 		if (m_settings.get_str(settings_pack::i2p_hostname).empty()) return;
-		if (m_i2p_conn.is_open()) return;
+		if (i2p_conn().is_open())
+			return;
 
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log())
@@ -3938,8 +3971,7 @@ retry:
 		// Check I2P connection health and reconnect if needed
 		// This handles cases where the connection drops during operation
 		// (e.g., after sleep/hibernation or SAM bridge restart)
-		if (!m_settings.get_str(settings_pack::i2p_hostname).empty()
-			&& !m_i2p_conn.is_open()
+		if (!m_settings.get_str(settings_pack::i2p_hostname).empty() && !i2p_conn().is_open()
 			&& !m_i2p_reconnecting)
 		{
 #ifndef TORRENT_DISABLE_LOGGING

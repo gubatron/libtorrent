@@ -179,8 +179,11 @@ set(libtorrent_aux_include_files
 	disk_job_fence.hpp
 	disk_job_pool.hpp
 	i2cp_identity.hpp
+	i2cp_session.hpp
 	i2cp_socket.hpp
+	i2cp_stream.hpp
 	i2cp_streaming.hpp
+	i2p_transport.hpp
 	drive_info.hpp
 	ed25519.hpp
 	enum_net.hpp
@@ -368,9 +371,11 @@ set(sources
 	http_parser.cpp
 	http_tracker_connection.cpp
 	i2cp_identity.cpp
+	i2cp_session.cpp
 	i2cp_socket.cpp
 	i2cp_streaming.cpp
 	i2p_stream.cpp
+	i2p_transport.cpp
 	identify_client.cpp
 	instantiate_connection.cpp
 	ip_filter.cpp

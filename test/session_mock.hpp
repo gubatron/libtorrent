@@ -160,15 +160,9 @@ struct session_mock : aux::session_interface
 #endif
 
 #if TORRENT_USE_I2P
-	std::string const& local_i2p_endpoint() const override
+	i2p_transport& i2p_conn() override
 	{
-		static std::string const empty;
-		return empty;
-	}
-	char const* i2p_session() const override { return nullptr; }
-	i2p_connection& i2p_conn() override
-	{
-		static i2p_connection dummy(_io_context);
+		static i2cp_transport dummy(_io_context);
 		return dummy;
 	}
 #endif

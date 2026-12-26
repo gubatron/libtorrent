@@ -867,9 +867,11 @@ SOURCES =
 	web_peer_connection
 	peer_connection_handle
 	i2cp_identity
+	i2cp_session
 	i2cp_socket
 	i2cp_streaming
 	i2p_stream
+	i2p_transport
 	instantiate_connection
 	natpmp
 	packet_buffer
