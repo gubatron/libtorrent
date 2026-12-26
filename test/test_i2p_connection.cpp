@@ -28,6 +28,7 @@ see LICENSE file.
 
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -981,6 +982,50 @@ TORRENT_TEST(accept_ignores_ports)
 
 		error_code ignore;
 		s.close(ignore);
+		sam.close();
+		run_to_completion(ios);
+	}
+}
+
+// the replies are "KEY=VALUE" pairs in any order, with some values quoted. Only
+// an explicit RESULT=OK is a success
+TORRENT_TEST(sam_reply_result)
+{
+	struct reply_t
+	{
+		char const* reply;
+		i2p_error::i2p_error_code expected;
+	};
+	for (reply_t const& r : {
+			 // this is what the Java SAM bridge replies to SESSION ADD
+			 reply_t{"RESULT=OK ID=\"foo\" MESSAGE=\"ADD foo\"", i2p_error::no_error},
+			 reply_t{"ID=\"foo\" RESULT=OK", i2p_error::no_error},
+			 reply_t{"ID=\"foo\" MESSAGE=\"ADD foo\" RESULT=I2P_ERROR", i2p_error::i2p_error},
+			 reply_t{"ID=\"foo\"", i2p_error::parse_failed},
+			 reply_t{"MESSAGE=\"not RESULT=OK\"", i2p_error::parse_failed},
+			 reply_t{"RESULT=", i2p_error::num_errors},
+		 })
+	{
+		std::printf("reply: %s\n", r.reply);
+		io_context ios;
+		scripted_sam sam(ios);
+		sam.serve({"HELLO REPLY RESULT=OK VERSION=3.1\n",
+			std::string("SESSION STATUS ") + r.reply + "\n",
+			naming_reply_me});
+
+		i2p_connection conn(ios);
+		bool done = false;
+		error_code open_ec;
+		conn.open("127.0.0.1", sam.port(), i2p_session_options{}, [&](error_code const& ec) {
+			open_ec = ec;
+			done = true;
+		});
+		run_until(ios, done);
+		TEST_EQUAL(open_ec.value(), int(r.expected));
+		TEST_EQUAL(conn.is_open(), r.expected == i2p_error::no_error);
+
+		error_code ignore;
+		conn.close(ignore);
 		sam.close();
 		run_to_completion(ios);
 	}

@@ -388,13 +388,14 @@ private:
 		if (expect2.empty() || expect2 != token)
 		{ handle_error(invalid_response, h); return; }
 
-		int result = 0;
+		int result = -1;
 		bool has_value = false;
 
 		for(;;)
 		{
 			string_view name;
-			std::tie(name, remaining) = aux::split_string(remaining, '=');
+			// a quoted value leaves the space following it
+			std::tie(name, remaining) = aux::split_string(aux::ltrim(remaining), '=');
 			if (name.empty()) break;
 			string_view value;
 			if (!remaining.empty() && remaining[0] == '"')
@@ -437,6 +438,13 @@ private:
 				m_name_lookup = value;
 				has_value = !value.empty();
 			}
+		}
+
+		// a success must be explicit
+		if (result < 0)
+		{
+			handle_error(invalid_response, h);
+			return;
 		}
 
 		error_code ec(result, i2p_category());
