@@ -74,6 +74,14 @@ constexpr test_transfer_flags_t ssl = 15_bit;
 constexpr test_transfer_flags_t i2p = 16_bit;
 // the SAM bridge only supports SAM 3.1, i.e. no MASTER session
 constexpr test_transfer_flags_t i2p_sam31 = 17_bit;
+// the SAM bridge behaves like the Java one, instead of i2pd
+constexpr test_transfer_flags_t i2p_java = 18_bit;
+// the SAM bridge supports SAM 3.3, but fails to create MASTER sessions
+constexpr test_transfer_flags_t i2p_refuse_master = 19_bit;
+// the peers connect once their SAM sessions have been idle for 10 minutes
+constexpr test_transfer_flags_t i2p_idle = 20_bit;
+// the SAM bridge ends the seed's first session
+constexpr test_transfer_flags_t i2p_session_lost = 21_bit;
 }
 
 void set_proxy(lt::session& ses,

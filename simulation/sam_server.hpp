@@ -30,8 +30,27 @@ namespace sim {
 
 struct sam_connection;
 
+struct sam_config
+{
+	// the highest SAM version supported is 3.<minor_version>
+	int minor_version = 3;
+
+	// behave like the Java SAM bridge, instead of i2pd. That is:
+	// * PING connections negotiating SAM 3.2 or later that have been idle for 3
+	//   minutes, and close them if there is no PONG for another 3
+	// * append the ports to the destination of incoming connections, on SAM 3.2
+	// * leave the connection open after a SESSION error
+	// * leave pending STREAM ACCEPTs open when their session ends, as it does up
+	//   to I2P 2.14.1
+	bool java = false;
+
+	// fail to create MASTER sessions
+	bool refuse_master = false;
+};
+
 struct sam_session
 {
+	std::weak_ptr<sam_connection> control;
 	std::string destination;
 	lt::sha256_hash dest_hash;
 	// "<base32 of dest_hash>.b32.i2p"
@@ -61,8 +80,7 @@ struct sam_state
 	// maps the IDs of STREAM subsessions to the ID of their MASTER session
 	std::map<std::string, std::string, std::less<>> subsessions;
 	std::function<void(asio::ip::address const&)> on_session;
-	// the highest SAM version supported is 3.<minor_version>
-	int minor_version = 3;
+	sam_config config;
 
 	sam_session* find_session(std::string_view id);
 	// the session that streams using this ID belong to. The ID is either
@@ -85,6 +103,8 @@ struct sam_connection : std::enable_shared_from_this<sam_connection>
 	// called on the STREAM CONNECT side
 	void pair_with(std::shared_ptr<sam_connection> acceptor);
 
+	void close(char const* reason);
+
 private:
 	enum class state_t
 	{
@@ -102,14 +122,15 @@ private:
 	void handle_line(std::string_view line);
 	void send(std::string buf);
 	void do_write();
-	void close(char const* reason);
 	void close_after_send(char const* reason);
 	void log(char const* fmt, ...) const TORRENT_FORMAT(2, 3);
 
 	void hello(std::string_view args);
+	void start_idle_timer();
+	void pong(std::string_view token);
+	void session_error(char const* message);
 	void session_create(std::string_view id, std::string_view style);
 	void session_add(std::string_view id, std::string_view style);
-	void session_remove(std::string_view id);
 	void naming_lookup(std::string_view name);
 	void stream_connect(std::string_view id, std::string_view dest);
 	void stream_accept(std::string_view id);
@@ -132,6 +153,10 @@ private:
 
 	std::string m_src_dest;
 
+	asio::high_resolution_timer m_idle_timer;
+	// the PING waiting for its PONG
+	std::string m_ping;
+
 	std::shared_ptr<sam_connection> m_peer;
 
 	std::array<char, 16384> m_recv_buffer{};
@@ -145,15 +170,17 @@ private:
 // a minimal SAMv3 bridge implementing just the subset of the protocol
 // libtorrent's i2p_stream and i2p_connection use. Streams between sessions
 // on the same bridge are relayed directly, there is no network beyond it.
-// The highest SAM version it claims to support is 3.<minor_version>. MASTER
-// sessions and subsessions require 3.3
+// MASTER sessions and subsessions require SAM 3.3
 struct sam_server
 {
-	sam_server(asio::io_context& ios, unsigned short listen_port, int minor_version = 3);
+	sam_server(asio::io_context& ios, unsigned short listen_port, sam_config const& config = {});
 
 	void stop();
 
 	std::optional<lt::sha256_hash> destination(asio::ip::address const& client) const;
+
+	// ends the client's session
+	void close_session(asio::ip::address const& client);
 
 	// makes ``name`` resolve to a new destination, whose streams are relayed
 	// to ``target``

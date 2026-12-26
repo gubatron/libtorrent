@@ -117,13 +117,13 @@ sam_tunnel const* sam_state::find_tunnel(std::string_view const name_or_b64) con
 }
 
 sam_server::sam_server(
-	asio::io_context& ios, unsigned short const listen_port, int const minor_version)
+	asio::io_context& ios, unsigned short const listen_port, sam_config const& config)
 	: m_ios(ios)
 	, m_listen_socket(ios)
 	, m_state(std::make_shared<sam_state>())
 	, m_conn(std::make_shared<sam_connection>(ios, m_state))
 {
-	m_state->minor_version = minor_version;
+	m_state->config = config;
 	auto const local_ip = ios.get_ips().front();
 	m_listen_socket.open(local_ip.is_v4() ? asio::ip::tcp::v4() : asio::ip::tcp::v6());
 	m_listen_socket.bind(asio::ip::tcp::endpoint(local_ip, listen_port));
@@ -163,10 +163,24 @@ std::optional<lt::sha256_hash> sam_server::destination(asio::ip::address const& 
 	return std::nullopt;
 }
 
+void sam_server::close_session(asio::ip::address const& client)
+{
+	for (auto const& s : m_state->sessions)
+	{
+		if (s.second.client != client)
+			continue;
+		// this removes the session
+		if (auto c = s.second.control.lock())
+			c->close("session ended by the test");
+		return;
+	}
+}
+
 sam_connection::sam_connection(asio::io_context& ios, std::shared_ptr<sam_state> state)
 	: m_ios(ios)
 	, m_socket(ios)
 	, m_state(std::move(state))
+	, m_idle_timer(ios)
 	, m_id(g_next_connection_id++)
 {}
 
@@ -244,6 +258,7 @@ void sam_connection::on_read(error_code const& ec, std::size_t const bytes_trans
 void sam_connection::handle_line(std::string_view const line)
 {
 	log("<== %.*s", int(std::min(line.size(), std::size_t(120))), line.data());
+	m_idle_timer.cancel();
 	auto const [cmd1, rest] = split(line, ' ');
 	auto const [cmd2, args] = split(rest, ' ');
 
@@ -260,16 +275,45 @@ void sam_connection::handle_line(std::string_view const line)
 		session_create(find_arg_value(args, "ID"), find_arg_value(args, "STYLE"));
 	else if (cmd1 == "SESSION"_sv && cmd2 == "ADD"_sv)
 		session_add(find_arg_value(args, "ID"), find_arg_value(args, "STYLE"));
-	else if (cmd1 == "SESSION"_sv && cmd2 == "REMOVE"_sv)
-		session_remove(find_arg_value(args, "ID"));
 	else if (cmd1 == "NAMING"_sv && cmd2 == "LOOKUP"_sv)
 		naming_lookup(find_arg_value(args, "NAME"));
 	else if (cmd1 == "STREAM"_sv && cmd2 == "CONNECT"_sv)
 		stream_connect(find_arg_value(args, "ID"), find_arg_value(args, "DESTINATION"));
 	else if (cmd1 == "STREAM"_sv && cmd2 == "ACCEPT"_sv)
 		stream_accept(find_arg_value(args, "ID"));
+	else if (cmd1 == "PING"_sv)
+		send("PONG " + std::string(rest) + "\n");
+	else if (cmd1 == "PONG"_sv)
+		pong(rest);
 	else
 		close("unknown command");
+
+	if (m_state->config.java && m_version >= 2 && m_conn_state == state_t::command)
+		start_idle_timer();
+}
+
+void sam_connection::start_idle_timer()
+{
+	m_idle_timer.expires_after(std::chrono::minutes(3));
+	m_idle_timer.async_wait([self = shared_from_this()](error_code const& ec) {
+		if (ec || self->m_conn_state != state_t::command)
+			return;
+		if (!self->m_ping.empty())
+		{
+			self->send("SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"PONG timeout\"\n");
+			self->close_after_send("PONG timeout");
+			return;
+		}
+		self->m_ping = std::to_string(self->m_id);
+		self->send("PING " + self->m_ping + "\n");
+		self->start_idle_timer();
+	});
+}
+
+void sam_connection::pong(std::string_view const token)
+{
+	if (token == m_ping)
+		m_ping.clear();
 }
 
 void sam_connection::hello(std::string_view const args)
@@ -281,7 +325,8 @@ void sam_connection::hello(std::string_view const args)
 			? v[2] - '0'
 			: def;
 	};
-	int const version = std::min(minor("MAX", m_state->minor_version), m_state->minor_version);
+	int const version =
+		std::min(minor("MAX", m_state->config.minor_version), m_state->config.minor_version);
 	if (version < minor("MIN", 0))
 	{
 		send("HELLO REPLY RESULT=NOVERSION\n");
@@ -293,22 +338,22 @@ void sam_connection::hello(std::string_view const args)
 	send("HELLO REPLY RESULT=OK VERSION=3." + std::to_string(version) + "\n");
 }
 
+void sam_connection::session_error(char const* const message)
+{
+	send("SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"" + std::string(message) + "\"\n");
+	if (!m_state->config.java)
+		close_after_send(message);
+}
+
 void sam_connection::session_create(std::string_view const id, std::string_view const style)
 {
 	bool const master = style == "MASTER"_sv;
-	// like i2pd, an unsupported STYLE ends the connection
 	if (master && m_version < 3)
-	{
-		send("SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"MASTER session is not supported\"\n");
-		close_after_send("MASTER session requires SAM 3.3");
-		return;
-	}
+		return session_error("MASTER session is not supported");
+	if (master && m_state->config.refuse_master)
+		return session_error("Address already in use");
 	if (!master && style != "STREAM"_sv)
-	{
-		send("SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"Unknown STYLE\"\n");
-		close_after_send("unknown STYLE");
-		return;
-	}
+		return session_error("Unknown STYLE");
 
 	if (id.empty() || m_state->find_session(id) || m_state->subsessions.count(id))
 	{
@@ -319,6 +364,7 @@ void sam_connection::session_create(std::string_view const id, std::string_view 
 	sam_session& s = m_state->sessions[std::string(id)];
 	std::tie(s.destination, s.dest_hash) = make_destination();
 	s.b32_name = lt::base32encode_i2p(s.dest_hash) + ".b32.i2p";
+	s.control = weak_from_this();
 	s.client = m_socket.remote_endpoint().address();
 	s.master = master;
 	m_session_id = id;
@@ -329,21 +375,12 @@ void sam_connection::session_create(std::string_view const id, std::string_view 
 void sam_connection::session_add(std::string_view const id, std::string_view const style)
 {
 	// subsessions can only be added on the control connection of their MASTER
-	// session. Like i2pd, any error other than a duplicate ID ends the
-	// connection, and the MASTER session with it
+	// session
 	sam_session const* const s = m_state->find_session(m_session_id);
 	if (m_version < 3 || s == nullptr || !s->master)
-	{
-		send("SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"Wrong session type\"\n");
-		close_after_send("SESSION ADD requires a MASTER session");
-		return;
-	}
+		return session_error("SESSION ADD requires a MASTER session");
 	if (style != "STREAM"_sv)
-	{
-		send("SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"Unsupported STYLE\"\n");
-		close_after_send("unsupported subsession STYLE");
-		return;
-	}
+		return session_error("Unsupported STYLE");
 	if (id.empty() || m_state->find_session(id) || m_state->subsessions.count(id))
 	{
 		send("SESSION STATUS RESULT=DUPLICATED_ID\n");
@@ -351,19 +388,11 @@ void sam_connection::session_add(std::string_view const id, std::string_view con
 	}
 
 	m_state->subsessions.emplace(std::string(id), m_session_id);
-	send("SESSION STATUS RESULT=OK DESTINATION=" + s->destination + "\n");
-}
-
-void sam_connection::session_remove(std::string_view const id)
-{
-	auto const it = m_state->subsessions.find(id);
-	if (it == m_state->subsessions.end() || it->second != m_session_id)
-	{
-		send("SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"Unknown subsession\"\n");
-		return;
-	}
-	m_state->subsessions.erase(it);
-	send("SESSION STATUS RESULT=OK\n");
+	if (m_state->config.java)
+		send("SESSION STATUS RESULT=OK ID=\"" + std::string(id) + "\" MESSAGE=\"ADD "
+			+ std::string(id) + "\"\n");
+	else
+		send("SESSION STATUS RESULT=OK DESTINATION=" + s->destination + "\n");
 }
 
 void sam_connection::naming_lookup(std::string_view const name)
@@ -480,7 +509,8 @@ void sam_connection::connect_tunnel(asio::ip::tcp::endpoint const& target)
 void sam_connection::pair_with(std::shared_ptr<sam_connection> acceptor)
 {
 	log("relaying to [%d]", acceptor->m_id);
-	acceptor->send(m_src_dest + "\n");
+	bool const ports = m_state->config.java && acceptor->m_version >= 2;
+	acceptor->send(m_src_dest + (ports ? " FROM_PORT=0 TO_PORT=0\n" : "\n"));
 	send("STREAM STATUS RESULT=OK\n");
 	m_peer = acceptor;
 	acceptor->m_peer = shared_from_this();
@@ -539,6 +569,7 @@ void sam_connection::close(char const* const reason)
 
 	error_code ignore;
 	m_socket.close(ignore);
+	m_idle_timer.cancel();
 
 	if (auto const it = m_state->sessions.find(m_session_id); it != m_state->sessions.end())
 	{
@@ -554,8 +585,9 @@ void sam_connection::close(char const* const reason)
 			c->send("STREAM STATUS RESULT=CANT_REACH_PEER\n");
 			c->close_after_send("target session closed");
 		}
-		while (auto a = pop_open(acceptors))
-			a->close("session closed");
+		if (!m_state->config.java)
+			while (auto a = pop_open(acceptors))
+				a->close("session closed");
 	}
 
 	if (auto peer = std::move(m_peer))
