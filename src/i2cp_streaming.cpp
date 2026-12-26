@@ -185,7 +185,7 @@ std::optional<packet> packet::parse(
 	std::copy(opts.begin(), opts.end(), sig.begin());
 	std::array<char, max_packet_size> signed_data;
 	std::copy(data.begin(), data.end(), signed_data.begin());
-	std::fill_n(signed_data.begin() + (opts.data() - data.data()), sig.size(), 0);
+	std::fill_n(signed_data.begin() + (opts.data() - data.data()), sig.size(), char(0));
 	if (!verify(sig, span<char const>(signed_data).first(data.size()), peer))
 		return {};
 	return p;
@@ -288,7 +288,7 @@ void stream::acknowledge(packet const& p, tick now)
 
 span<char const> stream::unsent() const
 {
-	return m_output.data().subspan(m_output_sent - m_output_start);
+	return m_output.data().subspan(std::ptrdiff_t(m_output_sent - m_output_start));
 }
 
 void stream::deliver(span<char const> const data, bool const close)
@@ -384,7 +384,8 @@ packet stream::make_packet(std::uint32_t seq, sent const& item) const
 	p.sequence = seq;
 	p.flags = item.flags;
 	if (item.size)
-		p.payload = m_output.data().subspan(item.offset - m_output_start, item.size);
+		p.payload =
+			m_output.data().subspan(std::ptrdiff_t(item.offset - m_output_start), item.size);
 	if (m_delay >= 0)
 	{
 		p.flags |= packet::delay_included;

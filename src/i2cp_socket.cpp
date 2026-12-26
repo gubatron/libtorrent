@@ -320,7 +320,7 @@ std::optional<router_message> i2cp_socket::parse_session_message(error_code& ec)
 			if (body.size() < 8)
 				break;
 			ptr += 4;
-			if (read_uint32(ptr) != body.size() - 8)
+			if (read_uint32(ptr) != std::uint32_t(body.size() - 8))
 				break;
 			return parse_datagram(body.subspan(8));
 		case host_reply_message: {

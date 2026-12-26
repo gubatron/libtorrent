@@ -256,7 +256,7 @@ TORRENT_TEST(open_session)
 	char const* ptr = signed_config.end() - 8;
 	auto const date = aux::read_uint64(ptr);
 	TEST_CHECK(date >= router_date && date < router_date + 10000);
-	std::fill(config.end() - 72, config.end(), 0);
+	std::fill(config.end() - 72, config.end(), char(0));
 	TEST_EQUAL(sha256(config), "49ebb12e299bff85e960122cb7938fc72f70fc1930ebb0befe3d82a23b7ae706");
 
 	auto const ls = c.receive();
