@@ -797,12 +797,15 @@ struct scripted_sam
 
 	int port() const { return m_acceptor.local_endpoint().port(); }
 
-	// serves one connection
-	void serve(std::vector<std::string> replies)
+	// serves one connection. An empty reply closes it. If there are replies for
+	// a second connection, it's accepted once the first one is closed
+	void serve(std::vector<std::string> replies, std::vector<std::string> second = {})
 	{
 		error_code ignore;
 		m_socket.close(ignore);
 		m_replies = std::move(replies);
+		m_second = std::move(second);
+		m_line.clear();
 		m_next_reply = 0;
 		m_acceptor.async_accept(m_socket, [this](error_code const& ec) {
 			if (!ec)
@@ -844,7 +847,11 @@ private:
 		m_socket.async_read_some(
 			boost::asio::buffer(m_buf), [this](error_code const& ec, std::size_t const len) {
 				if (ec)
+				{
+					if (ec != boost::asio::error::operation_aborted)
+						serve_second();
 					return;
+				}
 				m_pending.clear();
 				for (char const c : span<char const>(m_buf.data(), int(len)))
 				{
@@ -856,7 +863,11 @@ private:
 					lines.push_back(std::exchange(m_line, {}));
 					// a PONG is not a command
 					if (!starts_with(lines.back(), "PONG") && m_next_reply < m_replies.size())
+					{
+						if (m_replies[m_next_reply].empty())
+							return serve_second();
 						m_pending += m_replies[m_next_reply++];
+					}
 				}
 				if (m_pending.empty())
 					return read();
@@ -869,10 +880,18 @@ private:
 			});
 	}
 
+	void serve_second()
+	{
+		close_connection();
+		if (!m_second.empty())
+			serve(std::move(m_second));
+	}
+
 	tcp::acceptor m_acceptor;
 	tcp::socket m_socket;
 	std::array<char, 1024> m_buf;
 	std::vector<std::string> m_replies;
+	std::vector<std::string> m_second;
 	std::size_t m_next_reply = 0;
 	std::string m_line;
 	std::string m_pending;
@@ -1243,6 +1262,142 @@ TORRENT_TEST(sam_session_ends_while_idle)
 		sam.close();
 		run_to_completion(ios);
 	}
+}
+
+namespace {
+
+// the SAM bridge replies to the commands creating a MASTER session with
+// ``master_replies``, the last one of which is a failure. The session must be
+// created by a new connection, as a plain STREAM session
+void test_master_fallback(std::vector<std::string> master_replies)
+{
+	std::string const failure = master_replies.back();
+	std::printf("failure %d: %s\n", int(master_replies.size()), failure.c_str());
+	std::size_t const num_master_lines = master_replies.size();
+
+	io_context ios;
+	scripted_sam sam(ios);
+	sam.serve(std::move(master_replies),
+		{"HELLO REPLY RESULT=OK VERSION=3.1\n",
+			"SESSION STATUS RESULT=OK DESTINATION=foo\n",
+			naming_reply_me,
+			"NAMING REPLY RESULT=OK NAME=foo.i2p VALUE=foo-dest\n"});
+
+	i2p_connection conn(ios);
+	i2p_session_options options;
+	options.m_inbound_quantity = 7;
+	int opened = 0;
+	error_code open_ec;
+	conn.open("127.0.0.1", sam.port(), options, [&](error_code const& ec) {
+		open_ec = ec;
+		++opened;
+	});
+	auto const r = std::make_shared<lookup_result>();
+	conn.async_name_lookup("foo.i2p", record(r));
+	run_until(ios, r->called);
+
+	TEST_CHECK(!r->ec);
+	TEST_CHECK(!open_ec);
+	TEST_EQUAL(opened, 1);
+	TEST_CHECK(conn.is_open());
+	TEST_CHECK(!conn.is_master_session());
+
+	TEST_EQUAL(sam.lines.size(), num_master_lines + 4);
+	if (sam.lines.size() == num_master_lines + 4)
+	{
+		TEST_EQUAL(sam.lines[num_master_lines], "HELLO VERSION MIN=3.1 MAX=3.1");
+		std::string const& create = sam.lines[num_master_lines + 1];
+		TEST_CHECK(starts_with(
+			create, std::string("SESSION CREATE STYLE=STREAM ID=") + conn.session_id() + " "));
+		TEST_CHECK(create.find(" inbound.quantity=7 ") != std::string::npos);
+		// the SAM bridge may still be using the ID of the failed session
+		TEST_CHECK(sam.lines[1].find(conn.session_id()) == std::string::npos);
+	}
+
+	// the next session is another attempt at a MASTER session
+	sam.close_connection();
+	run_until_true(ios, [&] { return !conn.is_open(); });
+	sam.serve(master_session_replies);
+	open_sam_session(ios, conn, sam);
+	TEST_CHECK(conn.is_master_session());
+
+	error_code ignore;
+	conn.close(ignore);
+	sam.close();
+	run_to_completion(ios);
+}
+
+}
+
+// e.g. the Java SAM bridge can't create a MASTER session if its UDP port is
+// taken. It leaves the connection open, i2pd closes it
+TORRENT_TEST(sam_master_session_fallback)
+{
+	std::string const hello = master_session_replies[0];
+	std::string const ok = master_session_replies[1];
+	std::string const error =
+		"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"Address already in use\"\n";
+	test_master_fallback({hello, error});
+	test_master_fallback({hello, ""});
+	test_master_fallback({hello, ok, error});
+	test_master_fallback({hello, ok, "SESSION STATUS RESULT=DUPLICATED_ID\n"});
+	test_master_fallback({hello, ok, ""});
+}
+
+// there is only one more attempt, and none if the MASTER session wasn't what
+// failed or the session was closed
+TORRENT_TEST(sam_master_session_fallback_is_bounded)
+{
+	std::string const error = "SESSION STATUS RESULT=I2P_ERROR\n";
+	std::vector<std::string> const stream_replies{
+		"HELLO REPLY RESULT=OK VERSION=3.1\n", error, naming_reply_me};
+	for (auto const& replies :
+		{std::vector<std::string>{"HELLO REPLY RESULT=OK VERSION=3.3\n", error},
+			std::vector<std::string>{"HELLO REPLY RESULT=OK VERSION=3.1\n", error},
+			std::vector<std::string>{"HELLO REPLY RESULT=I2P_ERROR\n"},
+			std::vector<std::string>{""}})
+	{
+		bool const fallback = replies.size() == 2 && replies[0] == master_session_replies[0];
+		io_context ios;
+		scripted_sam sam(ios);
+		sam.serve(replies, stream_replies);
+		i2p_connection conn(ios);
+		int opened = 0;
+		error_code open_ec;
+		conn.open("127.0.0.1", sam.port(), i2p_session_options{}, [&](error_code const& ec) {
+			open_ec = ec;
+			++opened;
+		});
+		run_until_true(ios, [&] { return opened > 0; });
+		ios.run_for(100ms);
+		TEST_CHECK(open_ec);
+		TEST_EQUAL(opened, 1);
+		TEST_CHECK(!conn.is_open());
+		TEST_EQUAL(sam.lines.size(), replies.size() + (fallback ? 2 : 0));
+		sam.close();
+		run_to_completion(ios);
+	}
+
+	// close the session while its MASTER session is being created
+	io_context ios;
+	scripted_sam sam(ios);
+	sam.serve({master_session_replies[0]}, stream_replies);
+	i2p_connection conn(ios);
+	int opened = 0;
+	error_code open_ec;
+	conn.open("127.0.0.1", sam.port(), i2p_session_options{}, [&](error_code const& ec) {
+		open_ec = ec;
+		++opened;
+	});
+	run_until_true(ios, [&] { return sam.lines.size() == 2; });
+	error_code ignore;
+	conn.close(ignore);
+	ios.run_for(100ms);
+	TEST_EQUAL(open_ec, error_code(boost::asio::error::operation_aborted));
+	TEST_EQUAL(opened, 1);
+	TEST_EQUAL(sam.lines.size(), 2);
+	sam.close();
+	run_to_completion(ios);
 }
 #else
 TORRENT_TEST(dummy) {}

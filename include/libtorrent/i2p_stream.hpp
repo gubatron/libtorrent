@@ -136,12 +136,17 @@ struct TORRENT_EXTRA_EXPORT i2p_stream : aux::proxy_base
 	{
 		m_session_options = session_options;
 	}
+	i2p_session_options const& session_options() const { return m_session_options; }
 
 	void set_session_id(char const* id) { m_id = id; }
 
 	// true if cmd_create_master_session ended up creating a MASTER session
 	// with a STREAM subsession
 	bool is_master() const { return m_state == read_session_add_response; }
+
+	// true if cmd_create_master_session failed when creating the MASTER session
+	// or its subsession, as opposed to failing before getting that far
+	bool master_failed() const { return m_state == read_master_create_response || is_master(); }
 
 	// the binary destination to connect to, it must be valid
 	void set_destination(span<char const> d);
@@ -566,24 +571,7 @@ public:
 		// late completions of the replaced session must not affect the new one
 		close_sam_socket(boost::asio::error::operation_aborted);
 
-		m_state = sam_connecting;
-
-		char tmp[20];
-		aux::random_bytes(tmp);
-		m_session_id.resize(sizeof(tmp)*2);
-		aux::to_hex(tmp, &m_session_id[0]);
-
-		m_sam_socket = std::make_shared<control_stream>(m_io_service);
-		m_sam_socket->set_proxy(m_hostname, m_port);
-		m_sam_socket->set_command(i2p_stream::cmd_create_master_session);
-		m_sam_socket->set_session_id(m_session_id.c_str());
-		m_sam_socket->set_session_options(session_options);
-
-		ADD_OUTSTANDING_ASYNC("i2p_stream::on_sam_connect");
-		m_sam_socket->async_connect(tcp::endpoint(), aux::wrap_allocator(
-			[this,s=m_sam_socket](error_code const& ec, Handler hn) {
-				on_sam_connect(ec, s, std::move(hn));
-			}, std::move(handler)));
+		create_session(i2p_stream::cmd_create_master_session, session_options, std::move(handler));
 	}
 	void close(error_code&);
 
@@ -628,6 +616,32 @@ public:
 	}
 
 private:
+	// cmd is cmd_create_master_session or cmd_create_session
+	template <typename Handler>
+	void create_session(i2p_stream::command_t const cmd,
+		i2p_session_options const& session_options,
+		Handler handler)
+	{
+		m_state = sam_connecting;
+
+		char tmp[20];
+		aux::random_bytes(tmp);
+		m_session_id.resize(sizeof(tmp) * 2);
+		aux::to_hex(tmp, &m_session_id[0]);
+
+		m_sam_socket = std::make_shared<control_stream>(m_io_service);
+		m_sam_socket->set_proxy(m_hostname, m_port);
+		m_sam_socket->set_command(cmd);
+		m_sam_socket->set_session_id(m_session_id.c_str());
+		m_sam_socket->set_session_options(session_options);
+
+		ADD_OUTSTANDING_ASYNC("i2p_stream::on_sam_connect");
+		m_sam_socket->async_connect(tcp::endpoint(),
+			aux::wrap_allocator([this, s = m_sam_socket](error_code const& ec,
+									Handler hn) { on_sam_connect(ec, s, std::move(hn)); },
+				std::move(handler)));
+	}
+
 	template <typename Handler>
 	void on_sam_connect(error_code const& ec, std::shared_ptr<control_stream> const& s, Handler h)
 	{
@@ -637,6 +651,16 @@ private:
 		if (s != m_sam_socket)
 		{
 			std::move(h)(error_code(boost::asio::error::operation_aborted));
+			return;
+		}
+
+		if (ec && s->master_failed())
+		{
+			// The SAM bridge may support MASTER sessions, but still fail to
+			// create one. The Java SAM bridge does if its UDP port is taken.
+			// Settle for a STREAM session. It needs a new connection, this one
+			// may be closed or have a MASTER session already
+			create_session(i2p_stream::cmd_create_session, s->session_options(), std::move(h));
 			return;
 		}
 
