@@ -145,16 +145,6 @@ namespace libtorrent {
 			m_dest_hash = hasher256(m_dest).final();
 	}
 
-	void i2p_stream::set_sam_version(string_view const v)
-	{
-		// the version is "<major>.<minor>", and one of those we asked for. If
-		// it's not, we stick to SAM 3.1, which is what used to be assumed
-		// regardless of the response
-		if (v.size() != 3 || v[0] != '3' || v[1] != '.' || v[2] < '1' || v[2] > '3')
-			return;
-		m_sam_version = std::uint8_t(30 + (v[2] - '0'));
-	}
-
 	bool i2p_stream::format_connect_command()
 	{
 		std::string const dest = base64encode_i2p(m_dest);

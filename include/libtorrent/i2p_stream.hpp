@@ -105,7 +105,11 @@ struct TORRENT_EXTRA_EXPORT i2p_stream : aux::proxy_base
 		cmd_connect,
 		cmd_accept,
 		cmd_name_lookup,
-		cmd_incoming
+		cmd_incoming,
+		// like cmd_create_session, but if the SAM bridge supports SAM 3.3 it
+		// creates a MASTER session with a STREAM subsession. The session ID is
+		// that of the subsession, the MASTER session's is followed by "-m"
+		cmd_create_master_session
 	};
 
 	void set_command(command_t c) { m_command = c; }
@@ -116,16 +120,10 @@ struct TORRENT_EXTRA_EXPORT i2p_stream : aux::proxy_base
 	}
 
 	void set_session_id(char const* id) { m_id = id; }
-	std::string const& session_id() const { return m_id; }
 
-	// only used by cmd_create_session. If the SAM bridge supports SAM 3.3,
-	// a MASTER session is created, with a STREAM subsession by this ID.
-	// Otherwise a plain STREAM session is created and this ID is not used
-	void set_stream_session_id(char const* id) { m_stream_id = id; }
-
-	// true if cmd_create_session ended up creating a MASTER session with a
-	// STREAM subsession
-	bool is_master() const { return m_master; }
+	// true if cmd_create_master_session ended up creating a MASTER session
+	// with a STREAM subsession
+	bool is_master() const { return m_state == read_session_add_response; }
 
 	// the binary destination to connect to, it must be valid
 	void set_destination(span<char const> d);
@@ -211,7 +209,6 @@ private:
 	// base64 destination, optionally followed by a space and options
 	void set_incoming_destination(string_view line);
 	bool format_connect_command();
-	void set_sam_version(string_view v);
 
 	// formats a SAM command into m_buffer, ready to be handed to async_write().
 	// The command has to live in a member, and not in a local buffer, since it
@@ -279,7 +276,7 @@ private:
 		// 3.3 is only required for MASTER sessions. From 3.2 on, the SAM bridge
 		// appends ports to the destination of incoming connections, which
 		// streams have no use for
-		string_view const cmd = m_command == cmd_create_session
+		string_view const cmd = m_command == cmd_create_master_session
 			? "HELLO VERSION MIN=3.1 MAX=3.3\n"_sv
 			: "HELLO VERSION MIN=3.1 MAX=3.1\n"_sv;
 
@@ -390,6 +387,7 @@ private:
 
 		int result = -1;
 		bool has_value = false;
+		bool master_support = false;
 
 		for(;;)
 		{
@@ -430,8 +428,8 @@ private:
 			}
 			else if ("VERSION"_sv == name)
 			{
-				if (m_state == read_hello_response)
-					set_sam_version(value);
+				// we don't ask for anything newer
+				master_support = value == "3.3"_sv;
 			}
 			else if ("VALUE"_sv == name)
 			{
@@ -467,11 +465,15 @@ private:
 		case read_hello_response:
 			switch (m_command)
 			{
-				case cmd_create_session:
-					if (!m_stream_id.empty() && m_sam_version >= 33)
+				case cmd_create_master_session:
+					if (master_support)
+					{
 						send_session_create(std::move(h), "MASTER", read_master_create_response);
-					else
-						send_session_create(std::move(h), "STREAM", read_session_create_response);
+						break;
+					}
+					[[fallthrough]];
+				case cmd_create_session:
+					send_session_create(std::move(h), "STREAM", read_session_create_response);
 					break;
 				case cmd_accept:
 					send_accept(std::move(h));
@@ -489,16 +491,12 @@ private:
 		case read_connect_response:
 		case read_session_create_response:
 		case read_name_lookup_response:
+		case read_session_add_response:
 			std::vector<char>().swap(m_buffer);
 			std::move(h)(ec);
 			break;
 		case read_master_create_response:
 			send_session_add(std::move(h));
-			break;
-		case read_session_add_response:
-			m_master = true;
-			std::vector<char>().swap(m_buffer);
-			std::move(h)(ec);
 			break;
 		case read_accept_response:
 			// the SAM bridge is waiting for an incoming
@@ -561,7 +559,7 @@ private:
 	{
 		TORRENT_ASSERT(m_magic == 0x1337);
 		m_state = read_session_add_response;
-		if (!format_command("SESSION ADD STYLE=STREAM ID=%s\n", m_stream_id.c_str()))
+		if (!format_command("SESSION ADD STYLE=STREAM ID=%s\n", m_id.c_str()))
 		{
 			handle_error(boost::asio::error::message_size, h);
 			return;
@@ -585,12 +583,13 @@ private:
 		TORRENT_ASSERT(m_magic == 0x1337);
 		m_state = next_state;
 		if (!format_command(
-				"SESSION CREATE STYLE=%s ID=%s "
+				"SESSION CREATE STYLE=%s ID=%s%s "
 				"DESTINATION=TRANSIENT SIGNATURE_TYPE=7 i2cp.leaseSetEncType=4,0 "
 				"inbound.quantity=%d outbound.quantity=%d inbound.length=%d outbound.length=%d "
 				"inbound.lengthVariance=%d outbound.lengthVariance=%d\n",
 				style,
 				m_id.c_str(),
+				next_state == read_master_create_response ? "-m" : "",
 				m_session_options.m_inbound_quantity,
 				m_session_options.m_outbound_quantity,
 				m_session_options.m_inbound_length,
@@ -613,10 +612,9 @@ private:
 
 	// send and receive buffer
 	aux::vector<char> m_buffer;
-	// the IDs are copies. The i2p_connection they come from replaces its own
-	// when it opens a new SAM session, which may happen while we use them
+	// this is a copy, since the i2p_connection it comes from may open a new SAM
+	// session before we have sent it
 	std::string m_id;
-	std::string m_stream_id;
 	std::vector<char> m_dest;
 	sha256_hash m_dest_hash;
 	std::string m_name_lookup;
@@ -626,11 +624,6 @@ private:
 	command_t m_command;
 	state_t m_state;
 	bool m_closed = false;
-
-	// the SAM version negotiated with the bridge, as major * 10 + minor. 3.1
-	// is the oldest version we ask for
-	std::uint8_t m_sam_version = 31;
-	bool m_master = false;
 };
 
 class TORRENT_EXTRA_EXPORT i2p_connection
@@ -680,10 +673,8 @@ public:
 
 		m_sam_socket = std::make_shared<i2p_stream>(m_io_service);
 		m_sam_socket->set_proxy(m_hostname, m_port);
-		m_sam_socket->set_command(i2p_stream::cmd_create_session);
+		m_sam_socket->set_command(i2p_stream::cmd_create_master_session);
 		m_sam_socket->set_session_id(m_session_id.c_str());
-		m_stream_id = m_session_id + "-s";
-		m_sam_socket->set_stream_session_id(m_stream_id.c_str());
 		m_sam_socket->set_session_options(session_options);
 
 		ADD_OUTSTANDING_ASYNC("i2p_stream::on_sam_connect");
@@ -697,7 +688,7 @@ public:
 	// the ID of the SAM session to use for streams (STREAM CONNECT and STREAM
 	// ACCEPT). With a MASTER session, that's its STREAM subsession
 	// TODO: make this a string_view
-	char const* session_id() const { return m_master ? m_stream_id.c_str() : m_session_id.c_str(); }
+	char const* session_id() const { return m_session_id.c_str(); }
 
 	// true if the SAM session is a MASTER session (SAM 3.3), which
 	// subsessions of other styles can be added to
@@ -856,8 +847,6 @@ private:
 	std::string m_i2p_local_endpoint;
 	sha256_hash m_local_dest_hash;
 	std::string m_session_id;
-	// the ID of the STREAM subsession, when m_master is set
-	std::string m_stream_id;
 
 	// the current SAM session is a MASTER session, with a STREAM subsession
 	bool m_master = false;

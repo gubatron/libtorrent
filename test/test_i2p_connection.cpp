@@ -950,6 +950,58 @@ TORRENT_TEST(sam31_creates_stream_session)
 	}
 }
 
+// a stream belongs to the session it was created for, even if that is replaced
+// before the stream has told the SAM bridge which one it is
+TORRENT_TEST(stream_keeps_session_id)
+{
+	io_context ios;
+	scripted_sam sam1(ios);
+	sam1.serve({"HELLO REPLY RESULT=OK VERSION=3.3\n",
+		"SESSION STATUS RESULT=OK DESTINATION=foo\n",
+		"SESSION STATUS RESULT=OK DESTINATION=foo\n",
+		naming_reply_me});
+	i2p_connection conn(ios);
+	bool done = false;
+	conn.open(
+		"127.0.0.1", sam1.port(), i2p_session_options{}, [&](error_code const&) { done = true; });
+	run_until(ios, done);
+	TEST_CHECK(conn.is_open());
+	std::string const session_id = conn.session_id();
+
+	scripted_sam stream_sam(ios);
+	stream_sam.serve({"HELLO REPLY RESULT=OK VERSION=3.1\n", "STREAM STATUS RESULT=OK\n"});
+	i2p_stream s(ios);
+	s.set_proxy("127.0.0.1", stream_sam.port());
+	s.set_command(i2p_stream::cmd_connect);
+	s.set_destination(decode_i2p_destination(local_dest));
+	s.set_session_id(conn.session_id());
+	bool connected = false;
+	s.async_connect(tcp::endpoint(), [&](error_code const& ec) {
+		TEST_CHECK(!ec);
+		connected = true;
+	});
+
+	// this SAM bridge never answers
+	scripted_sam sam2(ios);
+	sam2.serve({});
+	conn.open("127.0.0.1", sam2.port(), i2p_session_options{}, [](error_code const&) {});
+	TEST_CHECK(conn.session_id() != session_id);
+	run_until(ios, connected);
+
+	TEST_EQUAL(stream_sam.lines.size(), 2);
+	if (stream_sam.lines.size() == 2)
+		TEST_CHECK(
+			starts_with(stream_sam.lines[1], "STREAM CONNECT ID=" + session_id + " DESTINATION="));
+
+	error_code ignore;
+	s.close(ignore);
+	conn.close(ignore);
+	sam1.close();
+	sam2.close();
+	stream_sam.close();
+	run_to_completion(ios);
+}
+
 // streams don't need anything newer than SAM 3.1. If the SAM bridge appends
 // the ports to the destination of an incoming connection anyway, as SAM 3.2
 // does, they are ignored
