@@ -24,8 +24,10 @@ see LICENSE file.
 #include "libtorrent/hasher.hpp"
 #include "libtorrent/io_context.hpp"
 
+#include "libtorrent/aux_/disable_warnings_push.hpp"
 #include <boost/asio/read_until.hpp>
 #include <boost/asio/write.hpp>
+#include "libtorrent/aux_/disable_warnings_pop.hpp"
 
 #include <tuple>
 #include <utility>
