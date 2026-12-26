@@ -26,6 +26,7 @@ see LICENSE file.
 #include "libtorrent/aux_/escape_string.hpp" // for decode_i2p_destination
 #include "libtorrent/hasher.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -33,6 +34,7 @@ see LICENSE file.
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace lt;
@@ -67,6 +69,7 @@ void run_to_completion(io_context& ios)
 
 void run_until(io_context& ios, bool const& done)
 {
+	ios.restart();
 	auto const deadline = std::chrono::steady_clock::now() + 10s;
 	while (!done && ios.run_one_until(deadline))
 	{}
@@ -807,6 +810,20 @@ struct scripted_sam
 		});
 	}
 
+	// sends something the client didn't ask for
+	void send(std::string const& line)
+	{
+		error_code ec;
+		boost::asio::write(m_socket, boost::asio::buffer(line), ec);
+		TEST_CHECK(!ec);
+	}
+
+	void close_connection()
+	{
+		error_code ignore;
+		m_socket.close(ignore);
+	}
+
 	void close()
 	{
 		error_code ignore;
@@ -816,9 +833,14 @@ struct scripted_sam
 
 	std::vector<std::string> lines;
 
+	// set to false to leave what the client sends in the socket
+	bool reading = true;
+
 private:
 	void read()
 	{
+		if (!reading)
+			return;
 		m_socket.async_read_some(
 			boost::asio::buffer(m_buf), [this](error_code const& ec, std::size_t const len) {
 				if (ec)
@@ -831,9 +853,9 @@ private:
 						m_line += c;
 						continue;
 					}
-					lines.push_back(std::move(m_line));
-					m_line.clear();
-					if (m_next_reply < m_replies.size())
+					lines.push_back(std::exchange(m_line, {}));
+					// a PONG is not a command
+					if (!starts_with(lines.back(), "PONG") && m_next_reply < m_replies.size())
 						m_pending += m_replies[m_next_reply++];
 				}
 				if (m_pending.empty())
@@ -1075,6 +1097,146 @@ TORRENT_TEST(sam_reply_result)
 		run_until(ios, done);
 		TEST_EQUAL(open_ec.value(), int(r.expected));
 		TEST_EQUAL(conn.is_open(), r.expected == i2p_error::no_error);
+
+		error_code ignore;
+		conn.close(ignore);
+		sam.close();
+		run_to_completion(ios);
+	}
+}
+
+namespace {
+
+void open_sam_session(io_context& ios, i2p_connection& conn, scripted_sam& sam)
+{
+	bool done = false;
+	error_code open_ec;
+	conn.open("127.0.0.1", sam.port(), i2p_session_options{}, [&](error_code const& ec) {
+		open_ec = ec;
+		done = true;
+	});
+	run_until(ios, done);
+	TEST_CHECK(!open_ec);
+	TEST_CHECK(conn.is_open());
+}
+
+// runs until the condition is met, or fails the test
+template <typename Pred>
+void run_until_true(io_context& ios, Pred pred)
+{
+	ios.restart();
+	auto const deadline = std::chrono::steady_clock::now() + 10s;
+	while (!pred() && ios.run_one_until(deadline))
+	{}
+	TEST_CHECK(pred());
+}
+
+std::vector<std::string> const master_session_replies{"HELLO REPLY RESULT=OK VERSION=3.3\n",
+	"SESSION STATUS RESULT=OK ID=\"foo\" MESSAGE=\"ADD foo\"\n",
+	"SESSION STATUS RESULT=OK ID=\"foo\" MESSAGE=\"ADD foo\"\n",
+	naming_reply_me};
+
+}
+
+// the Java SAM bridge ends the session if a PING isn't answered
+TORRENT_TEST(sam_ping)
+{
+	io_context ios;
+	scripted_sam sam(ios);
+	auto replies = master_session_replies;
+	// one PING before the reply to a lookup, and one right after it
+	replies.push_back(
+		"PING before\nNAMING REPLY RESULT=OK NAME=foo.i2p VALUE=foo-dest\nPING after\n");
+	sam.serve(replies);
+	i2p_connection conn(ios);
+	open_sam_session(ios, conn, sam);
+
+	auto const got = [&](char const* line) {
+		return [&sam, line] {
+			return std::count(sam.lines.begin(), sam.lines.end(), std::string(line)) == 1;
+		};
+	};
+
+	// while idle
+	sam.send("PING 1234 5678\n");
+	run_until_true(ios, got("PONG 1234 5678"));
+	sam.send("PING\n");
+	run_until_true(ios, got("PONG"));
+	TEST_CHECK(conn.is_open());
+
+	// while waiting for a reply
+	std::string dest;
+	error_code lookup_ec;
+	conn.async_name_lookup("foo.i2p", [&](error_code const& ec, char const* d) {
+		lookup_ec = ec;
+		if (d)
+			dest = d;
+	});
+	run_until_true(ios, got("PONG after"));
+	TEST_CHECK(got("PONG before")());
+	TEST_CHECK(!lookup_ec);
+	TEST_EQUAL(dest, "foo-dest");
+	TEST_CHECK(conn.is_open());
+
+	error_code ignore;
+	conn.close(ignore);
+	sam.close();
+	run_to_completion(ios);
+}
+
+// the replies to a SAM bridge that doesn't read them must not pile up
+TORRENT_TEST(sam_ping_replies_not_read)
+{
+	io_context ios;
+	scripted_sam sam(ios);
+	sam.serve(master_session_replies);
+	i2p_connection conn(ios);
+	open_sam_session(ios, conn, sam);
+
+	sam.reading = false;
+	std::string pings;
+	for (int i = 0; i < 16; ++i)
+		pings += "PING " + std::string(1000, 'a') + "\n";
+	// this is a lot more than the socket buffers hold
+	for (int i = 0; i < 4000 && conn.is_open(); ++i)
+	{
+		sam.send(pings);
+		ios.restart();
+		ios.poll();
+	}
+	TEST_CHECK(!conn.is_open());
+
+	error_code ignore;
+	conn.close(ignore);
+	sam.close();
+	run_to_completion(ios);
+}
+
+// the session is gone if the SAM bridge says so or closes the connection. It must
+// be noticed without a lookup, for the session to be opened again
+TORRENT_TEST(sam_session_ends_while_idle)
+{
+	for (char const* const line : {"",
+			 "SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"PONG timeout\"\n",
+			 "SESSION STATUS RESULT=OK\n",
+			 "bogus\n"})
+	{
+		std::printf("line: %s\n", line);
+		io_context ios;
+		scripted_sam sam(ios);
+		sam.serve(master_session_replies);
+		i2p_connection conn(ios);
+		open_sam_session(ios, conn, sam);
+
+		if (*line)
+			sam.send(line);
+		else
+			sam.close_connection();
+		run_until_true(ios, [&] { return !conn.is_open(); });
+		TEST_CHECK(!conn.is_master_session());
+
+		sam.serve(master_session_replies);
+		open_sam_session(ios, conn, sam);
 
 		error_code ignore;
 		conn.close(ignore);

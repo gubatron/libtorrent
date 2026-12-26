@@ -16,6 +16,7 @@ see LICENSE file.
 #if TORRENT_USE_I2P
 
 #include <list>
+#include <memory>
 #include <string>
 #include <vector>
 #include <functional>
@@ -81,6 +82,24 @@ namespace libtorrent {
 	{ return i2p_category(); }
 #endif
 
+	namespace aux {
+
+	// a reply from the SAM bridge. The strings point into the line it was
+	// parsed from
+	struct sam_reply
+	{
+		// the RESULT, or parse_failed if the line is not the expected kind of
+		// reply or doesn't have a RESULT
+		error_code ec;
+		string_view version;
+		string_view value;
+	};
+
+	// ``topic`` and ``type`` are the two words the line must start with
+	TORRENT_EXTRA_EXPORT sam_reply parse_sam_reply(
+		string_view line, string_view topic, string_view type);
+	}
+
 struct i2p_session_options
 {
 	int m_inbound_quantity = 3;
@@ -104,7 +123,6 @@ struct TORRENT_EXTRA_EXPORT i2p_stream : aux::proxy_base
 		cmd_create_session,
 		cmd_connect,
 		cmd_accept,
-		cmd_name_lookup,
 		cmd_incoming,
 		// like cmd_create_session, but if the SAM bridge supports SAM 3.3 it
 		// creates a MASTER session with a STREAM subsession. The session ID is
@@ -165,29 +183,9 @@ struct TORRENT_EXTRA_EXPORT i2p_stream : aux::proxy_base
 			}, std::move(h)));
 	}
 
-	std::string name_lookup() const { return m_name_lookup; }
-	void set_name_lookup(char const* name) { m_name_lookup = name; }
-
-	template <typename Handler>
-	void send_name_lookup(Handler h)
-	{
-		TORRENT_ASSERT(m_magic == 0x1337);
-		m_state = read_name_lookup_response;
-		if (!format_command("NAMING LOOKUP NAME=%s\n", m_name_lookup.c_str()))
-		{
-			post(get_executor(),
-				std::bind<void>(std::move(h), error_code(boost::asio::error::message_size)));
-			return;
-		}
-		ADD_OUTSTANDING_ASYNC("i2p_stream::start_read_line");
-		async_write(m_sock,
-			boost::asio::buffer(m_buffer),
-			aux::wrap_allocator(
-				[this](error_code const& ec, std::size_t, Handler hn) {
-					start_read_line(ec, std::move(hn));
-				},
-				std::move(h)));
-	}
+	// a NAMING REPLY or an incoming connection's destination line carries a
+	// whole destination, plus some protocol text
+	static constexpr int max_line_length = int(aux::max_i2p_destination_len) + 512;
 
 private:
 	enum state_t : std::uint8_t
@@ -196,14 +194,9 @@ private:
 		read_connect_response,
 		read_accept_response,
 		read_session_create_response,
-		read_name_lookup_response,
 		read_master_create_response,
 		read_session_add_response
 	};
-
-	// a NAMING REPLY or an incoming connection's destination line carries a
-	// whole destination, plus some protocol text
-	static constexpr int max_line_length = int(aux::max_i2p_destination_len) + 512;
 
 	// decodes and validates the line announcing an incoming connection. It's a
 	// base64 destination, optionally followed by a space and options
@@ -344,121 +337,20 @@ private:
 			return;
 		}
 
-		error_code invalid_response(i2p_error::parse_failed
-			, i2p_category());
-
-		string_view expect1;
-		string_view expect2;
-
-		switch (m_state)
+		string_view topic = "SESSION"_sv;
+		string_view type = "STATUS"_sv;
+		if (m_state == read_hello_response)
 		{
-			case read_hello_response:
-				expect1 = "HELLO"_sv;
-				expect2 = "REPLY"_sv;
-				break;
-			case read_connect_response:
-			case read_accept_response:
-				expect1 = "STREAM"_sv;
-				expect2 = "STATUS"_sv;
-				break;
-			case read_session_create_response:
-			case read_master_create_response:
-			case read_session_add_response:
-				expect1 = "SESSION"_sv;
-				expect2 = "STATUS"_sv;
-				break;
-			case read_name_lookup_response:
-				expect1 = "NAMING"_sv;
-				expect2 = "REPLY"_sv;
-				break;
+			topic = "HELLO"_sv;
+			type = "REPLY"_sv;
 		}
+		else if (m_state == read_connect_response || m_state == read_accept_response)
+			topic = "STREAM"_sv;
 
-		TORRENT_ASSERT(m_buffer[int(m_buffer.size()) - 1] == '\0');
-		string_view remaining(m_buffer.data(), m_buffer.size() - 1);
-		string_view token;
-
-		std::tie(token, remaining) = aux::split_string(remaining, ' ');
-		if (expect1.empty() || expect1 != token)
-		{ handle_error(invalid_response, h); return; }
-
-		std::tie(token, remaining) = aux::split_string(remaining, ' ');
-		if (expect2.empty() || expect2 != token)
-		{ handle_error(invalid_response, h); return; }
-
-		int result = -1;
-		bool has_value = false;
-		bool master_support = false;
-
-		for(;;)
-		{
-			string_view name;
-			// a quoted value leaves the space following it
-			std::tie(name, remaining) = aux::split_string(aux::ltrim(remaining), '=');
-			if (name.empty()) break;
-			string_view value;
-			if (!remaining.empty() && remaining[0] == '"')
-			{
-				std::tie(value, remaining) = aux::split_string(remaining.substr(1), '"');
-			}
-			else
-			{
-				std::tie(value, remaining) = aux::split_string(remaining, ' ');
-			}
-
-			if ("RESULT"_sv == name)
-			{
-				if ("OK"_sv == value)
-					result = i2p_error::no_error;
-				else if ("CANT_REACH_PEER"_sv == value)
-					result = i2p_error::cant_reach_peer;
-				else if ("I2P_ERROR"_sv == value)
-					result = i2p_error::i2p_error;
-				else if ("INVALID_KEY"_sv == value)
-					result = i2p_error::invalid_key;
-				else if ("INVALID_ID"_sv == value)
-					result = i2p_error::invalid_id;
-				else if ("TIMEOUT"_sv == value)
-					result = i2p_error::timeout;
-				else if ("KEY_NOT_FOUND"_sv == value)
-					result = i2p_error::key_not_found;
-				else if ("DUPLICATED_ID"_sv == value)
-					result = i2p_error::duplicated_id;
-				else
-					result = i2p_error::num_errors; // unknown error
-			}
-			else if ("VERSION"_sv == name)
-			{
-				// we don't ask for anything newer
-				master_support = value == "3.3"_sv;
-			}
-			else if ("VALUE"_sv == name)
-			{
-				m_name_lookup = value;
-				has_value = !value.empty();
-			}
-		}
-
-		// a success must be explicit
-		if (result < 0)
-		{
-			handle_error(invalid_response, h);
+		aux::sam_reply const reply =
+			aux::parse_sam_reply({m_buffer.data(), m_buffer.size() - 1}, topic, type);
+		if (handle_error(reply.ec, h))
 			return;
-		}
-
-		error_code ec(result, i2p_category());
-		if (ec)
-		{
-			std::move(h)(ec);
-			return;
-		}
-
-		// m_name_lookup still holds the name that was looked up, it must not be
-		// mistaken for the destination
-		if (m_state == read_name_lookup_response && !has_value)
-		{
-			handle_error(invalid_response, h);
-			return;
-		}
 
 		switch (m_state)
 		{
@@ -466,7 +358,7 @@ private:
 			switch (m_command)
 			{
 				case cmd_create_master_session:
-					if (master_support)
+					if (reply.version == "3.3"_sv)
 					{
 						send_session_create(std::move(h), "MASTER", read_master_create_response);
 						break;
@@ -482,18 +374,16 @@ private:
 					send_connect(std::move(h));
 					break;
 				case cmd_none:
-				case cmd_name_lookup:
 				case cmd_incoming:
 					std::vector<char>().swap(m_buffer);
-					std::move(h)(ec);
+					std::move(h)(e);
 			}
 			break;
 		case read_connect_response:
 		case read_session_create_response:
-		case read_name_lookup_response:
 		case read_session_add_response:
 			std::vector<char>().swap(m_buffer);
-			std::move(h)(ec);
+			std::move(h)(e);
 			break;
 		case read_master_create_response:
 			send_session_add(std::move(h));
@@ -617,7 +507,6 @@ private:
 	std::string m_id;
 	std::vector<char> m_dest;
 	sha256_hash m_dest_hash;
-	std::string m_name_lookup;
 
 	i2p_session_options m_session_options;
 
@@ -628,6 +517,23 @@ private:
 
 class TORRENT_EXTRA_EXPORT i2p_connection
 {
+	using name_lookup_handler = std::function<void(error_code const&, char const*)>;
+
+	// the connection controlling a SAM session, which ends when it's closed.
+	// Outstanding operations may complete after the session was replaced. The
+	// buffers they use belong to the connection
+	struct control_stream : i2p_stream
+	{
+		using i2p_stream::i2p_stream;
+
+		std::string read_buffer;
+		// the commands being written, and the ones to write next
+		std::string write_buffer;
+		std::string write_queue;
+		// called with the next NAMING REPLY
+		name_lookup_handler on_lookup;
+	};
+
 public:
 	explicit i2p_connection(io_context& ios);
 	~i2p_connection();
@@ -658,11 +564,7 @@ public:
 		if (m_hostname.empty()) return;
 
 		// late completions of the replaced session must not affect the new one
-		if (m_sam_socket)
-		{
-			error_code ignore;
-			m_sam_socket->close(ignore);
-		}
+		close_sam_socket(boost::asio::error::operation_aborted);
 
 		m_state = sam_connecting;
 
@@ -671,7 +573,7 @@ public:
 		m_session_id.resize(sizeof(tmp)*2);
 		aux::to_hex(tmp, &m_session_id[0]);
 
-		m_sam_socket = std::make_shared<i2p_stream>(m_io_service);
+		m_sam_socket = std::make_shared<control_stream>(m_io_service);
 		m_sam_socket->set_proxy(m_hostname, m_port);
 		m_sam_socket->set_command(i2p_stream::cmd_create_master_session);
 		m_sam_socket->set_session_id(m_session_id.c_str());
@@ -727,7 +629,7 @@ public:
 
 private:
 	template <typename Handler>
-	void on_sam_connect(error_code const& ec, std::shared_ptr<i2p_stream> const& s, Handler h)
+	void on_sam_connect(error_code const& ec, std::shared_ptr<control_stream> const& s, Handler h)
 	{
 		COMPLETE_ASYNC("i2p_stream::on_sam_connect");
 
@@ -751,13 +653,19 @@ private:
 
 		m_master = s->is_master();
 
-		do_name_lookup("ME", aux::wrap_allocator(
-			[this](error_code const& e, char const* dst, Handler hn) {
-				set_local_endpoint(e, dst, std::move(hn));
-			}, std::move(h)));
-	}
+		// from now on, there is always an outstanding read
+		read_line(s);
 
-	using name_lookup_handler = std::function<void(error_code const&, char const*)>;
+		do_name_lookup("ME",
+			[this, w = std::weak_ptr<control_stream>(s), hn = std::move(h)](
+				error_code const& e, char const* dst) mutable {
+				// this SAM session was closed or replaced
+				if (w.lock() != m_sam_socket)
+					std::move(hn)(e);
+				else
+					set_local_endpoint(e, dst, std::move(hn));
+			});
+	}
 
 	// returns false if dest is not a valid base64 destination
 	bool set_local_destination(string_view dest);
@@ -765,65 +673,19 @@ private:
 	void abort_name_lookups(error_code const& ec);
 	void drop_session(error_code const& ec);
 
-	template <typename Handler>
-	void do_name_lookup(std::string const& name, Handler handler)
-	{
-		TORRENT_ASSERT(m_state == sam_idle);
-		m_state = sam_name_lookup;
-		m_sam_socket->set_name_lookup(name.c_str());
-		m_sam_socket->send_name_lookup(aux::wrap_allocator(
-			[this,s=m_sam_socket](error_code const& ec, Handler hn) {
-				on_name_lookup(ec, s, std::move(hn));
-			}, std::move(handler)));
-	}
+	// fails the outstanding lookup, but not the queued ones
+	void close_sam_socket(error_code const& ec);
 
-	template <typename Handler>
-	void on_name_lookup(error_code const& ec, std::shared_ptr<i2p_stream> const& s, Handler handler)
-	{
-		// this SAM session was closed or replaced
-		if (s != m_sam_socket)
-		{
-			std::move(handler)(error_code(boost::asio::error::operation_aborted), nullptr);
-			return;
-		}
-
-		m_state = sam_idle;
-
-		std::string const name = m_sam_socket->name_lookup();
-
-		// a transport error closes the SAM socket, nothing would answer the
-		// queued lookups
-		if (ec && !s->is_open())
-			drop_session(ec);
-
-		if (ec)
-			std::move(handler)(ec, nullptr);
-		else
-			std::move(handler)(ec, name.c_str());
-
-		// the handler may have dropped the session, failing the queued lookups
-		// with its error, or started a lookup of its own
-		if (s != m_sam_socket || m_state != sam_idle || m_name_lookup.empty())
-			return;
-
-		// do_name_lookup() may complete synchronously and re-enter, the entry
-		// must not be left in the queue
-		auto nl = std::move(m_name_lookup.front());
-		m_name_lookup.pop_front();
-		do_name_lookup(nl.first, std::move(nl.second));
-	}
-
+	void do_name_lookup(string_view name, name_lookup_handler handler);
+	void send_command(string_view command, string_view argument);
+	void write_commands(std::shared_ptr<control_stream> const& s);
+	void read_line(std::shared_ptr<control_stream> const& s);
+	void on_read_line(
+		error_code const& ec, std::size_t len, std::shared_ptr<control_stream> const& s);
 
 	template <typename Handler>
 	void set_local_endpoint(error_code const& ec, char const* dest, Handler h)
 	{
-		// the endpoint and queue belong to the session that replaced this one
-		if (ec == boost::asio::error::operation_aborted)
-		{
-			std::move(h)(ec);
-			return;
-		}
-
 		error_code e = ec;
 		if (!e && (dest == nullptr || !set_local_destination(dest)))
 			e = error_code(i2p_error::parse_failed, i2p_category());
@@ -839,7 +701,7 @@ private:
 	}
 
 	// to talk to i2p SAM bridge
-	std::shared_ptr<i2p_stream> m_sam_socket;
+	std::shared_ptr<control_stream> m_sam_socket;
 	std::string m_hostname;
 	int m_port;
 
