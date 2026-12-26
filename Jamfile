@@ -868,6 +868,7 @@ SOURCES =
 	peer_connection_handle
 	i2cp_identity
 	i2cp_socket
+	i2cp_streaming
 	i2p_stream
 	instantiate_connection
 	natpmp

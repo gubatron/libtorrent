@@ -359,6 +359,7 @@ SOURCES = \
   http_tracker_connection.cpp     \
   i2cp_identity.cpp               \
   i2cp_socket.cpp                 \
+  i2cp_streaming.cpp              \
   i2p_stream.cpp                  \
   identify_client.cpp             \
   instantiate_connection.cpp      \
@@ -593,6 +594,7 @@ HEADERS = \
   aux_/drive_info.hpp               \
   aux_/i2cp_identity.hpp            \
   aux_/i2cp_socket.hpp              \
+  aux_/i2cp_streaming.hpp           \
   aux_/ed25519.hpp                  \
   aux_/enum_net.hpp                 \
   aux_/escape_string.hpp            \
@@ -958,6 +960,7 @@ TEST_SOURCES = \
   test_http_connection.cpp \
   test_http_parser.cpp \
   test_i2cp_socket.cpp \
+  test_i2cp_streaming.cpp \
   test_i2p_connection.cpp \
   test_identify_client.cpp \
   test_info_hash.cpp \
