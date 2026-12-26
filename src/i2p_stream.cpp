@@ -136,9 +136,9 @@ namespace libtorrent {
 		m_dest_hash = hasher256(d).final();
 	}
 
-	void i2p_stream::set_incoming_destination(string_view const d)
+	void i2p_stream::set_incoming_destination(string_view const line)
 	{
-		m_dest = decode_i2p_destination(d);
+		m_dest = decode_i2p_destination(aux::split_string(line, ' ').first);
 		if (m_dest.empty())
 			m_dest_hash.clear();
 		else

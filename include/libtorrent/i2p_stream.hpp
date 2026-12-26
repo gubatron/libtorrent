@@ -207,8 +207,9 @@ private:
 	// whole destination, plus some protocol text
 	static constexpr int max_line_length = int(aux::max_i2p_destination_len) + 512;
 
-	// decodes and validates the base64 destination of an incoming connection
-	void set_incoming_destination(string_view d);
+	// decodes and validates the line announcing an incoming connection. It's a
+	// base64 destination, optionally followed by a space and options
+	void set_incoming_destination(string_view line);
 	bool format_connect_command();
 	void set_sam_version(string_view v);
 
@@ -275,14 +276,21 @@ private:
 
 		// send hello command
 		m_state = read_hello_response;
-		// 3.3 is only required for MASTER sessions
-		static const char cmd[] = "HELLO VERSION MIN=3.1 MAX=3.3\n";
+		// 3.3 is only required for MASTER sessions. From 3.2 on, the SAM bridge
+		// appends ports to the destination of incoming connections, which
+		// streams have no use for
+		string_view const cmd = m_command == cmd_create_session
+			? "HELLO VERSION MIN=3.1 MAX=3.3\n"_sv
+			: "HELLO VERSION MIN=3.1 MAX=3.1\n"_sv;
 
 		ADD_OUTSTANDING_ASYNC("i2p_stream::start_read_line");
-		async_write(m_sock, boost::asio::buffer(cmd, sizeof(cmd) - 1), aux::wrap_allocator(
-			[this](error_code const& ec, std::size_t, Handler hn) {
-				start_read_line(ec, std::move(hn));
-			}, std::move(h)));
+		async_write(m_sock,
+			boost::asio::buffer(cmd.data(), cmd.size()),
+			aux::wrap_allocator(
+				[this](error_code const& ec, std::size_t, Handler hn) {
+					start_read_line(ec, std::move(hn));
+				},
+				std::move(h)));
 	}
 
 	template <typename Handler>

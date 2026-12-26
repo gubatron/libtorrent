@@ -948,6 +948,43 @@ TORRENT_TEST(sam31_creates_stream_session)
 		run_to_completion(ios);
 	}
 }
+
+// streams don't need anything newer than SAM 3.1. If the SAM bridge appends
+// the ports to the destination of an incoming connection anyway, as SAM 3.2
+// does, they are ignored
+TORRENT_TEST(accept_ignores_ports)
+{
+	for (char const* const ports : {"", " FROM_PORT=0 TO_PORT=0"})
+	{
+		io_context ios;
+		scripted_sam sam(ios);
+		sam.serve({"HELLO REPLY RESULT=OK VERSION=3.1\n",
+			"STREAM STATUS RESULT=OK\n" + local_dest + ports + "\n"});
+
+		i2p_stream s(ios);
+		s.set_proxy("127.0.0.1", sam.port());
+		s.set_command(i2p_stream::cmd_accept);
+		s.set_session_id("foo");
+		bool done = false;
+		error_code accept_ec;
+		s.async_connect(tcp::endpoint(), [&](error_code const& ec) {
+			accept_ec = ec;
+			done = true;
+		});
+		run_until(ios, done);
+
+		TEST_CHECK(!accept_ec);
+		TEST_EQUAL(sam.lines.size(), 2);
+		if (!sam.lines.empty())
+			TEST_EQUAL(sam.lines[0], "HELLO VERSION MIN=3.1 MAX=3.1");
+		TEST_CHECK(s.destination() == span<char const>(decode_i2p_destination(local_dest)));
+
+		error_code ignore;
+		s.close(ignore);
+		sam.close();
+		run_to_completion(ios);
+	}
+}
 #else
 TORRENT_TEST(dummy) {}
 #endif
